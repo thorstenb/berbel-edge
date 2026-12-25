@@ -1,5 +1,14 @@
 # Home Assistant integration for Berbel Skyline extractor hoods
 
+[![Documentation](https://img.shields.io/badge/docs-thorstenb.github.io%2Fberbel--edge-blue)](https://thorstenb.github.io/berbel-edge/)
+[![GitHub release](https://img.shields.io/github/v/release/thorstenb/berbel-edge)](https://github.com/thorstenb/berbel-edge/releases)
+<!-- [![hacs_badge](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://github.com/hacs/integration) -->
+<!-- [![Quality scale: Silver](https://img.shields.io/badge/quality%20scale-silver-C0C0C0)](https://github.com/thorstenb/berbel-edge/blob/main/custom_components/berbel/quality_scale.yaml) -->
+[![Test](https://github.com/thorstenb/berbel-edge/actions/workflows/test.yml/badge.svg)](https://github.com/thorstenb/berbel-edge/actions/workflows/test.yml)
+[![Lint](https://github.com/thorstenb/berbel-edge/actions/workflows/lint.yml/badge.svg)](https://github.com/thorstenb/berbel-edge/actions/workflows/lint.yml)
+[![Validate](https://github.com/thorstenb/berbel-edge/actions/workflows/validate.yml/badge.svg)](https://github.com/thorstenb/berbel-edge/actions/workflows/validate.yml)
+[![codecov](https://codecov.io/gh/thorstenb/berbel-edge/graph/badge.svg)](https://codecov.io/gh/thorstenb/berbel-edge)
+
 This is a Home Assistant integration for my **Berbel Skyline Edge**
 island range hood. It might, or might not work with other Berbel
 models.
