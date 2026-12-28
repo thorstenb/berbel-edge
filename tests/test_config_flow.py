@@ -165,3 +165,16 @@ async def test_user_step_ignores_already_configured_hoods(
         )
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "no_devices_found"
+
+
+async def test_user_step_ignores_devices_without_a_name(hass: HomeAssistant) -> None:
+    """A device that advertises no local name is never listed."""
+    with patch(
+        "custom_components.berbel.config_flow.async_discovered_service_info",
+        return_value=[make_service_info(name="", address="AA:BB:CC:DD:EE:FF")],
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_USER}
+        )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "no_devices_found"

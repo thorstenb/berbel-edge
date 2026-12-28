@@ -20,12 +20,15 @@ Assistant dependencies.
 import asyncio
 import importlib.util
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from berbel_ble import BerbelDevice, LiftMotion
 from berbel_ble.const import (
-    CHAR_COMMAND,
+    CHAR_DEVICE_INFO,
+    CHAR_FIRMWARE_REVISION,
     CHAR_MAIN_STATE,
+    CHAR_MODEL_NUMBER,
     CHAR_SETTINGS,
     COMMAND_FAN_BOOST,
     COMMAND_FAN_LEVEL_1,
@@ -34,7 +37,6 @@ from berbel_ble.const import (
     COMMAND_FAN_OFF,
     COMMAND_LIFT_DOWN,
     COMMAND_LIFT_UP,
-    COMMAND_RELEASE,
     SETTINGS_OFFSET_DOWN_COLOR_TEMP,
     SETTINGS_OFFSET_EFFECT_COLOR_TEMP,
     SETTINGS_OFFSET_TOP_COLOR_TEMP,
@@ -48,6 +50,18 @@ from berbel_ble.const import (
     STATE_OFFSET_TOP_BRIGHTNESS,
 )
 
+from .common import (
+    ADDRESS,
+    SETTINGS_FRAME,
+    FakeBLEDevice,
+    FakeClient,
+    frame,
+    frame_with,
+    inject,
+    inject_settings,
+    press_writes,
+)
+
 # hack to load Kelvin mapping helpers
 _INTEGRATION_CONST_SPEC = importlib.util.spec_from_file_location(
     "berbel_integration_const",
@@ -55,38 +69,6 @@ _INTEGRATION_CONST_SPEC = importlib.util.spec_from_file_location(
 )
 integration_const = importlib.util.module_from_spec(_INTEGRATION_CONST_SPEC)
 _INTEGRATION_CONST_SPEC.loader.exec_module(integration_const)
-
-ADDRESS = "9C:9E:FF:FF:FF:FF"
-
-# Some real-world mid-travel capture from berbel-info.md
-FRAME_TEMPLATE = bytes.fromhex(
-    "02:83:00:00:a8:00:00:00:05:5c:ff:60:00:ff:00:00:00:00:01:"
-    "00:00:00:00:00:00:00:00:00:00:00:00".replace(":", "")
-)
-
-
-class FakeBLEDevice:
-    """The two attributes of a BLEDevice that BerbelDevice reads."""
-
-    def __init__(self) -> None:
-        self.address = ADDRESS
-        self.name = "SKE_P"
-
-
-class FakeClient:
-    """A connected Bluetooth client that records every GATT write. Use respond
-    callbacks to simulate Berbel device answers."""
-
-    def __init__(self) -> None:
-        self.is_connected = True
-        self.writes: list[tuple[str, bytes]] = []
-        self.respond = None
-
-    async def write_gatt_char(self, characteristic, data, response=False):
-        self.writes.append((characteristic, bytes(data)))
-        if self.respond is not None:
-            self.respond(characteristic, bytes(data))
-
 
 def make_device(**kwargs) -> BerbelDevice:
     return BerbelDevice(FakeBLEDevice(), **kwargs)
@@ -114,38 +96,6 @@ def connected_device(echo_frames: bool = False) -> tuple[BerbelDevice, FakeClien
     return device, client
 
 
-def frame_with(original: bytes, changes: dict[int, int]) -> bytes:
-    """The original frame with the given byte changes applied."""
-    data = bytearray(original)
-    for offset, value in changes.items():
-        data[offset] = value
-    return bytes(data)
-
-
-def frame(motion: int, position: int, changes: dict[int, int] | None = None) -> bytes:
-    return frame_with(FRAME_TEMPLATE, {0: motion, 1: position, **(changes or {})})
-
-
-def inject(device: BerbelDevice, data: bytes) -> None:
-    """Deliver a main state frame the way a Bluetooth indication would."""
-    device._on_state_indication(None, bytearray(data))
-
-
-def inject_settings(device: BerbelDevice, data: bytes) -> None:
-    """Deliver a settings frame the way a Bluetooth indication would."""
-    device._on_settings_indication(None, bytearray(data))
-
-
-def press_writes(*codes: int) -> list[tuple[str, bytes]]:
-    """The GATT writes a sequence of button presses: each command code is
-    written to the command characteristic - followed by a release command."""
-    writes = []
-    for code in codes:
-        writes.append((CHAR_COMMAND, bytes([0x00, code])))
-        writes.append((CHAR_COMMAND, bytes([0x00, COMMAND_RELEASE])))
-    return writes
-
-
 async def deliver_state_after_press(
     device: BerbelDevice, client: FakeClient, data: bytes
 ) -> None:
@@ -155,13 +105,6 @@ async def deliver_state_after_press(
             break
         await asyncio.sleep(0.005)
     inject(device, data)
-
-
-# A real settings frame from the capture, with the down light set to a cold temperature.
-SETTINGS_FRAME = bytes.fromhex(
-    "4f:90:00:00:00:00:1a:ff:23:00:00:00:00:00:00:00:00:01:"
-    "00:00:00:00:00:00:00:00".replace(":", "")
-)
 
 
 def test_state_updates_with_every_indication():
@@ -501,3 +444,290 @@ def test_color_temp_bytes_round_trip_through_kelvin_unchanged():
     for byte in (0, 1, 64, 128, 191, 254, 255):
         kelvin = integration_const.byte_to_kelvin(byte)
         assert integration_const.kelvin_to_byte(kelvin) == byte
+
+
+# Tests of the connection lifecycle: start, stop, disconnects and the
+# reconnect loop, with establish_connection patched to hand out fake
+# clients.
+
+
+DEVICE_NAME_READ = b"SKYLINE_EDGE\x00\xff\xff"
+
+
+class FakeGattClient:
+    """A client as establish_connection returns it: readable characteristics,
+    notification bookkeeping and a disconnect."""
+
+    def __init__(self) -> None:
+        self.is_connected = True
+        self.reads = {
+            CHAR_DEVICE_INFO: DEVICE_NAME_READ,
+            CHAR_MODEL_NUMBER: b"SKE-100",
+            CHAR_FIRMWARE_REVISION: b"1.2.3",
+            CHAR_MAIN_STATE: frame(LiftMotion.IDLE_TOP, 0x4F),
+            CHAR_SETTINGS: SETTINGS_FRAME,
+        }
+        self.failing_reads: set[str] = set()
+        self.start_notify_error: Exception | None = None
+        self.notifying: list[str] = []
+        self.stopped_notifications: list[str] = []
+        self.disconnected = False
+        self.disconnected_callback = None
+
+    async def read_gatt_char(self, characteristic):
+        if characteristic in self.failing_reads:
+            raise OSError("read failed")
+        return bytearray(self.reads[characteristic])
+
+    async def start_notify(self, characteristic, callback):
+        if self.start_notify_error is not None:
+            raise self.start_notify_error
+        self.notifying.append(characteristic)
+
+    async def stop_notify(self, characteristic):
+        self.stopped_notifications.append(characteristic)
+
+    async def disconnect(self):
+        self.is_connected = False
+        self.disconnected = True
+
+
+def patched_establish(clients: list):
+    """Patch establish_connection to hand out the given fake clients in order.
+    A list entry that is an exception is raised in place of a connection."""
+
+    async def fake_establish(cls, ble_device, name, disconnected_callback=None, **kwargs):
+        item = clients.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        item.disconnected_callback = disconnected_callback
+        return item
+
+    return patch("berbel_ble.device.establish_connection", fake_establish)
+
+
+def test_identity_is_unknown_before_the_first_connection():
+    device = make_device()
+    assert device.address == ADDRESS
+    assert device.name is None
+    assert device.model is None
+    assert device.fw_version is None
+
+
+def test_set_ble_device_replaces_the_device_for_the_next_connection():
+    device = make_device()
+    fresh = FakeBLEDevice()
+    device.set_ble_device(fresh)
+    assert device._ble_device is fresh
+
+
+def test_start_reads_the_identity_and_both_frames_and_stop_disconnects():
+    device = make_device()
+    client = FakeGattClient()
+
+    async def scenario() -> None:
+        with patched_establish([client]):
+            await device.start()
+        assert device.available
+        assert device.name == "SKYLINE_EDGE"
+        assert device.model == "SKE-100"
+        assert device.fw_version == "1.2.3"
+        assert device.state is not None
+        assert device.settings is not None
+        assert client.notifying == [CHAR_MAIN_STATE, CHAR_SETTINGS]
+        await device.stop()
+        assert client.stopped_notifications == [CHAR_MAIN_STATE, CHAR_SETTINGS]
+        assert client.disconnected
+        assert not device.available
+
+    asyncio.run(scenario())
+
+
+def test_start_survives_unreadable_or_empty_identity_strings():
+    device = make_device()
+    client = FakeGattClient()
+    client.failing_reads.add(CHAR_DEVICE_INFO)
+    client.reads[CHAR_MODEL_NUMBER] = b"  \x00"
+
+    async def scenario() -> None:
+        with patched_establish([client]):
+            await device.start()
+        assert device.name is None
+        assert device.model is None
+        assert device.fw_version == "1.2.3"
+        await device.stop()
+
+    asyncio.run(scenario())
+
+
+def test_connecting_while_connected_changes_nothing():
+    device = make_device()
+    client = FakeGattClient()
+
+    async def scenario() -> None:
+        # The empty client list would raise if a second connection were established.
+        with patched_establish([client]):
+            await device.start()
+            await device._connect()
+        assert device._client is client
+        await device.stop()
+
+    asyncio.run(scenario())
+
+
+def test_failed_subscription_closes_the_half_established_connection():
+    device = make_device()
+    client = FakeGattClient()
+    client.start_notify_error = OSError("subscription refused")
+
+    async def scenario() -> None:
+        with patched_establish([client]), pytest.raises(OSError):
+            await device.start()
+        assert client.disconnected
+        assert not device.available
+        await device.stop()
+
+    asyncio.run(scenario())
+
+
+def test_dropped_connection_reconnects_with_backoff(monkeypatch):
+    monkeypatch.setattr("berbel_ble.device.RECONNECT_BACKOFF_BASE_SECONDS", 0.01)
+    device = make_device()
+    first = FakeGattClient()
+    second = FakeGattClient()
+
+    async def scenario() -> None:
+        with patched_establish([first, OSError("still away"), second]):
+            await device.start()
+            first.is_connected = False
+            device._handle_disconnect(first)
+            assert not device.available
+            # A second drop report while the reconnect loop runs starts no second loop.
+            await asyncio.sleep(0)
+            task = device._reconnect_task
+            assert task is not None
+            device._schedule_reconnect()
+            assert device._reconnect_task is task
+            for _ in range(400):
+                if device.available:
+                    break
+                await asyncio.sleep(0.005)
+        assert device.available
+        assert device._client is second
+        await device.stop()
+
+    asyncio.run(scenario())
+
+
+def test_dropped_foreign_connection_is_ignored():
+    device = make_device()
+    client = FakeGattClient()
+
+    async def scenario() -> None:
+        with patched_establish([client]):
+            await device.start()
+        stray = FakeGattClient()
+        device._handle_disconnect(stray)
+        assert device.available
+        assert device._client is client
+        await device.stop()
+
+    asyncio.run(scenario())
+
+
+def test_stop_cancels_a_running_reconnect(monkeypatch):
+    monkeypatch.setattr("berbel_ble.device.RECONNECT_BACKOFF_BASE_SECONDS", 30.0)
+    device = make_device()
+    client = FakeGattClient()
+
+    async def failing_establish(*args, **kwargs):
+        raise OSError("hood is away")
+
+    async def scenario() -> None:
+        with patched_establish([client]):
+            await device.start()
+        with patch("berbel_ble.device.establish_connection", failing_establish):
+            client.is_connected = False
+            device._handle_disconnect(client)
+            # Let the loop make its failed attempt and settle into the backoff sleep.
+            await asyncio.sleep(0.05)
+            assert device._reconnect_task is not None
+            await device.stop()
+        assert device._reconnect_task is None
+        assert not device.available
+
+    asyncio.run(scenario())
+
+
+def test_no_reconnect_is_scheduled_before_start():
+    device = make_device()
+    device._schedule_reconnect()
+    assert device._reconnect_task is None
+
+
+def test_short_settings_frame_is_dropped():
+    device = make_device()
+    inject_settings(device, SETTINGS_FRAME)
+    before = device.settings
+    inject_settings(device, SETTINGS_FRAME[:5])
+    assert device.settings is before
+
+
+def test_commands_require_a_connection():
+    device = make_device()
+    with pytest.raises(RuntimeError):
+        asyncio.run(device.lift_up())
+
+
+def test_frame_writes_require_a_received_frame():
+    device, client = connected_device()
+    with pytest.raises(RuntimeError):
+        asyncio.run(device.set_down_light(1))
+    with pytest.raises(RuntimeError):
+        asyncio.run(device.set_down_color_temp(1))
+    assert client.writes == []
+
+
+def test_unconfirmed_frame_writes_return_after_the_timeout(monkeypatch):
+    monkeypatch.setattr("berbel_ble.device._FRAME_CONFIRM_TIMEOUT_SECONDS", 0.01)
+    device, client = connected_device()
+    inject(device, frame(LiftMotion.IDLE_TOP, 0x4F))
+    inject_settings(device, SETTINGS_FRAME)
+    asyncio.run(device.set_down_light(5))
+    asyncio.run(device.set_top_color_temp(5))
+    assert len(client.writes) == 2
+
+
+def test_lift_stop_without_a_state_frame_does_nothing():
+    device, client = connected_device()
+    asyncio.run(device.lift_stop())
+    assert client.writes == []
+
+
+def test_lift_stop_presses_up_while_the_lift_moves_up():
+    device, client = connected_device()
+    inject(device, frame(LiftMotion.MOVING_UP, 0x60))
+    asyncio.run(device.lift_stop())
+    assert client.writes == press_writes(COMMAND_LIFT_UP)
+
+
+def test_failed_stop_press_withdraws_the_stop_request():
+    device, client = connected_device()
+    inject(device, frame(LiftMotion.MOVING_DOWN, 0x60))
+
+    def explode(characteristic: str, data: bytes) -> None:
+        raise OSError("connection lost")
+
+    client.respond = explode
+    with pytest.raises(OSError):
+        asyncio.run(device.lift_stop())
+    # The stop never reached the hood, so the next stop the lift makes on its own still
+    # counts as an end stop.
+    assert device._lift_stop_requested is False
+
+
+def test_unknown_package_attribute_raises():
+    import berbel_ble
+
+    with pytest.raises(AttributeError):
+        berbel_ble.no_such_export  # noqa: B018
