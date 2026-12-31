@@ -15,6 +15,11 @@
       "connectable": true
     }
   ],
+  "categories": [
+    "lighting.bulbs_lamps",
+    "climate.fans_ventilation",
+    "appliances_cleaning.cooking"
+  ],
   "codeowners": ["@thorstenb"],
   "config_flow": true,
   "dependencies": ["bluetooth_adapters"],
